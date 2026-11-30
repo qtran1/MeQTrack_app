@@ -18,6 +18,40 @@ as_sample_matrix <- function(x, basenames) {
          dimnames = list(names(x), basename(as.character(basenames))[1]))
 }
 
+#' Align an openSesame matrix (samples as columns) to the sample sheet row order.
+#'
+#' openSesame names columns from IDAT prefixes (usually sample_sheet$Sample_Name
+#' for GEO-style sheets), while older MeQTrack paths matched on Sentrix_ID only.
+align_sesame_matrix <- function(mat, sample_sheet) {
+  mat <- as.matrix(mat)
+  cols <- colnames(mat)
+  if (is.null(cols)) {
+    stop("openSesame result has no column names; cannot align to the sample sheet.")
+  }
+  keys <- list(
+    sample_sheet$Sample_Name,
+    sample_sheet$Sentrix_ID,
+    basename(as.character(sample_sheet$Basename))
+  )
+  idx <- rep(NA_integer_, nrow(sample_sheet))
+  for (key in keys) {
+    miss <- is.na(idx)
+    if (!any(miss)) break
+    idx[miss] <- match(key[miss], cols)
+  }
+  if (anyNA(idx)) {
+    stop(
+      "Could not match openSesame columns to the sample sheet for: ",
+      paste(sample_sheet$Sample_Name[is.na(idx)], collapse = ", "),
+      ". openSesame columns (first 5): ",
+      paste(head(cols, 5), collapse = ", ")
+    )
+  }
+  out <- mat[, idx, drop = FALSE]
+  colnames(out) <- sample_sheet$Sample_Name
+  out
+}
+
 #' Read sample sheet
 #'
 #' @param sample_sheet_path Path to sample sheet CSV
@@ -388,17 +422,33 @@ preprocess_methylation <- function(sample_sheet, array_type = "auto",
   #   2. "reached CPU time limit" – LSF tracks cumulative CPU time across all
   #      forked child processes and kills the job when the queue limit is hit.
   #
-  # Solution: force SerialParam when running inside an LSF job (detected via
-  # the LSB_JOBID environment variable), otherwise use MulticoreParam.
+  # Solution: SerialParam on LSF and on Linux HPC login/compute nodes unless
+  # MEQTRACK_ALLOW_MULTICORE=true. MulticoreParam + nested BLAS threads often
+  # triggers pthread_create() failures (return code 22) inside openSesame/SWAN.
   in_lsf <- nchar(Sys.getenv("LSB_JOBID")) > 0
+  allow_mc <- tolower(Sys.getenv("MEQTRACK_ALLOW_MULTICORE", "false")) %in%
+    c("1", "true", "yes")
+  if (threads > 1L) {
+    Sys.setenv(
+      OMP_NUM_THREADS = "1",
+      OPENBLAS_NUM_THREADS = "1",
+      MKL_NUM_THREADS = "1",
+      VECLIB_MAXIMUM_THREADS = "1"
+    )
+  }
   bpparam <- tryCatch({
-    if (in_lsf) {
-      message("LSF job detected (LSB_JOBID=", Sys.getenv("LSB_JOBID"),
-              "): using SerialParam to avoid fork-based CPU time limit issues.")
+    if (in_lsf || !allow_mc) {
+      if (in_lsf) {
+        message("LSF job detected (LSB_JOBID=", Sys.getenv("LSB_JOBID"),
+                "): using SerialParam to avoid fork-based CPU time limit issues.")
+      } else {
+        message("Using SerialParam for openSesame (set MEQTRACK_ALLOW_MULTICORE=true to enable MulticoreParam).")
+      }
       BiocParallel::SerialParam()
     } else if (threads > 1 && .Platform$OS.type == "unix") {
-      message("Parallel backend: MulticoreParam (", threads, " workers)")
-      BiocParallel::MulticoreParam(threads)
+      workers <- min(as.integer(threads), 2L)
+      message("Parallel backend: MulticoreParam (", workers, " workers)")
+      BiocParallel::MulticoreParam(workers)
     } else {
       message("Parallel backend: SerialParam (threads = ", threads, ")")
       BiocParallel::SerialParam()
@@ -415,10 +465,12 @@ preprocess_methylation <- function(sample_sheet, array_type = "auto",
   message("Check rgSet: ", class(rgset)[1], " with ", ncol(rgset), " samples and ", nrow(rgset), " probes")
   save(rgset, file = file.path(output_dir, "rgset.RData"))
 
-  # Get sample information
+  # Sample_ID matches RGChannelSet / openSesame column names (GEO Sample_Name).
   sample_info <- data.frame(
-    Sample_ID = sample_sheet$Sentrix_ID,
-    Sample_Name = sample_sheet$Sample_Name
+    Sample_ID = sample_sheet$Sample_Name,
+    Sample_Name = sample_sheet$Sample_Name,
+    Sentrix_ID = sample_sheet$Sentrix_ID,
+    stringsAsFactors = FALSE
   )
 
   # Check normalization method and use default if invalid
@@ -442,8 +494,7 @@ preprocess_methylation <- function(sample_sheet, array_type = "auto",
   # "incorrect number of dimensions". Restore the matrix shape, naming the
   # column the way sesame names it for multi-sample runs (the IDAT prefix).
   beta_v2 <- as_sample_matrix(beta_v2, sample_sheet$Basename)
-
-  beta <- beta_v2[, match(sample_sheet$Sentrix_ID, colnames(beta_v2)), drop = FALSE]
+  beta <- align_sesame_matrix(beta_v2, sample_sheet)
   message("Number of rows in beta: ", nrow(beta))
 
   ## openSesame(..., func = pOOBAH) doesn't accept collapseToPfx /
@@ -480,10 +531,9 @@ preprocess_methylation <- function(sample_sheet, array_type = "auto",
             nrow(detection_p), " x ", ncol(detection_p))
   }
 
-  detection_p_df = as.data.frame(detection_p)
-  detection_p_df <- detection_p_df[, match(sample_sheet$Sentrix_ID, colnames(detection_p_df)),
-                                   drop = FALSE]
-  message("Number of rows in detection_p: ", nrow(detection_p)) 
+  detection_p <- align_sesame_matrix(detection_p, sample_sheet)
+  detection_p_df <- as.data.frame(detection_p)
+  message("Number of rows in detection_p: ", nrow(detection_p))
   
   # Add predicted sex
   message("Predicting sex based on methylation patterns...")

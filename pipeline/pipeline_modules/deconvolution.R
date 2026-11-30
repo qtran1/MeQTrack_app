@@ -20,12 +20,12 @@
 # ---------------------------------------------------------------------------
 
 #' Map our array_type to the deconvMe `array` argument ('450k' or 'EPIC').
-#' EPICv2 isn't natively supported by deconvMe -> NA (skip).
+#' EPICv2 has no deconvMe manifest — harmonise to EPIC first (see below).
 .deconv_array <- function(array_type) {
   switch(toupper(as.character(array_type)),
          "450K"   = "450k",
          "EPIC"   = "EPIC",
-         "EPICV2" = NA_character_,
+         "EPICV2" = "EPIC",
          NA_character_)
 }
 
@@ -53,9 +53,17 @@ run_deconvolution <- function(rgset, array_type,
   arr <- .deconv_array(array_type)
   if (is.na(arr)) {
     message("Cell-type deconvolution not supported for array type '", array_type,
-            "' (deconvMe handles 450k/EPIC; EPICv2 would need EPIC conversion) ",
-            "- skipping.")
+            "' (deconvMe handles 450k/EPIC) - skipping.")
     return(NULL)
+  }
+
+  if (toupper(as.character(array_type)) == "EPICV2") {
+    message("Harmonising EPICv2 RGChannelSet to EPIC for deconvMe...")
+    if (!exists(".remap_rgset_manifest", mode = "function")) {
+      stop(".remap_rgset_manifest not available (merge_platforms.R should be sourced).")
+    }
+    out_type <- "IlluminaHumanMethylationEPIC"
+    rgset <- .remap_rgset_manifest(rgset, out_type)
   }
 
   message("Building MethylSet and running deconvMe (",

@@ -59,6 +59,14 @@ option_list <- list(
   make_option("--merge_which", type="character", default="raw",
               help="Which beta matrix to merge [raw|filtered] (default raw)",
               metavar="which"),
+  make_option("--merge_by", type="character", default="beta",
+              help=paste("Merge strategy: beta (intersect saved beta matrices)",
+                         "or rgset (minfi::combineArrays on rgset.RData per run)"),
+              metavar="mode"),
+  make_option("--merge_rgset_target", type="character", default="EPIC",
+              help=paste("When --merge_by rgset: harmonised manifest",
+                         "[27k|450k|EPIC] passed to combineArrays outType"),
+              metavar="array"),
   make_option("--batch_correct", action="store_true", default=FALSE,
               help=paste("Apply ComBat platform batch correction to the merged",
                          "cohort, writing beta_values_combat.txt.gz alongside",
@@ -271,10 +279,17 @@ run_merge_step <- function() {
                     paste(sprintf("%s=%s", names(sources), sources),
                           collapse = ", ")), log_file)
 
+  merge_by <- match.arg(opt$merge_by, c("beta", "rgset"))
+  if (merge_by == "rgset") {
+    log_message(paste("RGSet merge target:", opt$merge_rgset_target), log_file)
+  }
+
   res <- merge_platforms(sources, output_dir = main_dir,
+                         merge_by = merge_by,
+                         rgset_target = opt$merge_rgset_target,
                          policy = "intersection", which = opt$merge_which)
-  log_message(sprintf("Merged cohort: %d probes x %d samples",
-                      nrow(res$beta), ncol(res$beta)), log_file)
+  log_message(sprintf("Merged cohort (%s): %d probes x %d samples",
+                      merge_by, nrow(res$beta), ncol(res$beta)), log_file)
 
   si <- res$sample_info
   platform <- si$Platform[match(colnames(res$beta), si$Sample_ID)]

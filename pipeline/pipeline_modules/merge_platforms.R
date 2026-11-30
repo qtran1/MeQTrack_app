@@ -3,9 +3,10 @@
 #
 # Public API:
 #   merge_platform_betas(sources, policy = "intersection")
+#   merge_platform_rgsets(sources, target = "EPIC")
 #   merge_platform_sample_info(sources)
 #   merge_platform_segments(sources, output_file)
-#   merge_platforms(sources, output_dir, policy)
+#   merge_platforms(sources, output_dir, merge_by = "beta", ...)
 #   correct_platform_batch(beta, platform, covariates = NULL)
 #   platform_batch_diagnostics(beta, platform, control = NULL)
 #
@@ -13,7 +14,8 @@
 # label it was run as. Preprocessing must be per-platform: minfi's
 # read.metharray.exp(force = TRUE) silently truncates to the smallest common
 # probe set when IDAT sizes differ, so a mixed cohort read in one shot yields a
-# corrupted probe space. We therefore never merge upstream of beta values.
+# corrupted probe space. Beta merging keeps the CpG intersection explicitly;
+# RGSet merging uses minfi::combineArrays() to harmonise to a chosen manifest.
 #
 # Note on probe IDs: the preprocessing step already strips EPICv2 design
 # suffixes (cg00000029_TC21 -> cg00000029) and collapses replicate probes to
@@ -185,6 +187,199 @@ merge_platform_betas <- function(sources, policy = "intersection",
        platform_of_sample = platform_of_sample)
 }
 
+#' Remap an RGChannelSet probe address space to a target Illumina manifest.
+#'
+#' Extends minfi:::.convertArray_450k_epic() to EPICv2 (and any manifest
+#' getManifest() understands) by dropping the 450k/EPIC-only guard.
+.remap_rgset_manifest <- function(rgSet, outType) {
+  if (!requireNamespace("minfi", quietly = TRUE)) {
+    stop("Package 'minfi' is required for RGSet harmonisation.")
+  }
+  minfi:::.isRGOrStop(rgSet)
+  cur <- as.character(minfi::annotation(rgSet)["array"])
+  outType <- as.character(outType)
+  if (identical(cur, outType)) {
+    return(rgSet)
+  }
+
+  if (minfi:::.is450k(rgSet) || minfi:::.isEPIC(rgSet)) {
+    return(minfi:::.convertArray_450k_epic(rgSet, outType = outType))
+  }
+
+  getAnn <- getFromNamespace(".getAnnotationFromOutType", "minfi")
+  manifest1 <- minfi::getManifest(outType)
+  manifest2 <- minfi::getManifest(rgSet)
+  keepAddresses <- list()
+
+  .norm_probe_name <- function(n) sub("_.*$", "", n)
+
+  remap_type <- function(type, check_fn = NULL) {
+    probes1 <- minfi::getProbeInfo(manifest1, type = type)
+    probes2 <- minfi::getProbeInfo(manifest2, type = type)
+    n1 <- .norm_probe_name(probes1$Name)
+    n2 <- .norm_probe_name(probes2$Name)
+    commonNames <- intersect(n1, n2)
+    if (!length(commonNames)) {
+      return(invisible(NULL))
+    }
+    probes1 <- probes1[match(commonNames, n1), , drop = FALSE]
+    probes2 <- probes2[match(commonNames, n2), , drop = FALSE]
+    if (!is.null(check_fn)) {
+      check_fn(probes1, probes2)
+    }
+    if (type %in% c("I", "SnpI")) {
+      translate <- c(probes1$AddressA, probes1$AddressB)
+      names(translate) <- c(probes2$AddressA, probes2$AddressB)
+    } else if (type %in% c("II", "SnpII")) {
+      translate <- probes1$AddressA
+      names(translate) <- probes2$AddressA
+    } else if (type == "Control") {
+      commonAddress <- intersect(probes1$Address, probes2$Address)
+      probes1 <- probes1[match(commonAddress, probes1$Address), , drop = FALSE]
+      keepAddresses[[type]] <<- unname(probes1$Address)
+      return(invisible(NULL))
+    } else {
+      return(invisible(NULL))
+    }
+    wh <- which(rownames(rgSet) %in% names(translate))
+    rownames(rgSet)[wh] <- translate[rownames(rgSet)[wh]]
+    keepAddresses[[type]] <<- unname(translate)
+    invisible(NULL)
+  }
+
+  # EPICv2 Name fields carry design suffixes; sequence/colour checks from the
+  # 450k<->EPIC converter are too strict after CpG-level name normalisation.
+  remap_type("I")
+  remap_type("II")
+  remap_type("SnpI")
+  remap_type("SnpII")
+  remap_type("Control")
+
+  keepAddresses <- unlist(keepAddresses, use.names = FALSE)
+  keepAddresses <- keepAddresses[keepAddresses %in% rownames(rgSet)]
+  if (!length(keepAddresses)) {
+    stop("No shared manifest addresses when remapping to ", outType, ".")
+  }
+  rgSet <- rgSet[keepAddresses, ]
+  minfi::annotation(rgSet) <- getAnn(outType)
+  rgSet
+}
+
+#' Map user-facing array label to minfi combineArrays outType.
+.rgset_target_out_type <- function(target) {
+  target <- toupper(trimws(as.character(target)))
+  target <- gsub("[^A-Z0-9]", "", target)
+  out <- switch(target,
+                "27K" = "IlluminaHumanMethylation27k",
+                "450K" = "IlluminaHumanMethylation450k",
+                "EPIC" = "IlluminaHumanMethylationEPIC",
+                NA_character_)
+  if (is.na(out)) {
+    stop("`rgset_target` must be one of: 27k, 450k, EPIC; got: ", target)
+  }
+  out
+}
+
+#' Load rgset.RData from a completed MeQTrack run directory.
+.load_run_rgset <- function(run_dir, platform_label) {
+  path <- file.path(run_dir, "processed_data", "rgset.RData")
+  if (!file.exists(path)) {
+    stop("rgset.RData not found for platform ", platform_label, ": ", path)
+  }
+  env <- new.env(parent = emptyenv())
+  load(path, envir = env)
+  if (exists("rgset", envir = env, inherits = FALSE)) {
+    rg <- get("rgset", envir = env)
+  } else if (exists("RGset", envir = env, inherits = FALSE)) {
+    rg <- get("RGset", envir = env)
+  } else {
+    objs <- ls(envir = env)
+    rg_candidates <- objs[vapply(objs, function(nm) {
+      inherits(get(nm, envir = env), "RGChannelSet")
+    }, logical(1))]
+    if (length(rg_candidates) != 1L) {
+      stop("Could not find RGChannelSet in ", path)
+    }
+    rg <- get(rg_candidates[[1L]], envir = env)
+  }
+  if (!inherits(rg, "RGChannelSet")) {
+    stop("Object in ", path, " is not an RGChannelSet.")
+  }
+  rg
+}
+
+#' Merge per-platform RGChannelSets with minfi::combineArrays().
+#'
+#' @param sources Named vector platform -> run directory (needs rgset.RData each).
+#' @param target  Output manifest: 27k, 450k, or EPIC.
+#' @return List with rgset, probes_per_platform, n_common, platform_of_sample, out_type.
+merge_platform_rgsets <- function(sources, target = "EPIC") {
+  if (!requireNamespace("minfi", quietly = TRUE)) {
+    stop("Package 'minfi' is required for RGSet merging.")
+  }
+  src <- .as_sources(sources)
+  out_type <- .rgset_target_out_type(target)
+
+  rgsets <- list()
+  n_probes <- integer(nrow(src))
+  for (i in seq_len(nrow(src))) {
+    p <- src$platform[i]
+    message(sprintf("merge_platform_rgsets: loading %s from %s...", p, src$dir[i]))
+    rg <- .load_run_rgset(src$dir[i], p)
+    if (anyDuplicated(colnames(rg))) {
+      stop("Duplicate sample names within platform ", p, " RGSet.")
+    }
+    cur_array <- as.character(minfi::annotation(rg)["array"])
+    if (!identical(cur_array, out_type)) {
+      message(sprintf("  harmonising %s (%s) -> %s...", p, cur_array, out_type))
+      rg <- .remap_rgset_manifest(rg, out_type)
+    }
+    rgsets[[p]] <- rg
+    n_probes[i] <- nrow(rg)
+    message(sprintf("  %s: %d probe rows x %d samples (after harmonise)",
+                    p, nrow(rg), ncol(rg)))
+  }
+  names(n_probes) <- src$platform
+
+  all_cols <- unlist(lapply(rgsets, colnames), use.names = FALSE)
+  if (anyDuplicated(all_cols)) {
+    dup <- unique(all_cols[duplicated(all_cols)])
+    stop("Sample(s) present in more than one platform RGSet: ",
+         paste(dup, collapse = ", "))
+  }
+
+  combined <- rgsets[[1]]
+  if (length(rgsets) > 1L) {
+    for (i in 2:length(rgsets)) {
+      message(sprintf("merge_platform_rgsets: combineArrays -> %s (+%s)...",
+                      out_type, names(rgsets)[i]))
+      combined <- minfi::combineArrays(combined, rgsets[[i]], outType = out_type)
+    }
+  } else {
+    combined <- minfi::combineArrays(combined, outType = out_type)
+  }
+
+  platform_of_sample <- rep(names(rgsets), vapply(rgsets, ncol, integer(1)))
+  names(platform_of_sample) <- colnames(combined)
+
+  message(sprintf(
+    "merge_platform_rgsets: combined RGSet %d probe rows x %d samples (target %s).",
+    nrow(combined), ncol(combined), target))
+
+  list(rgset = combined,
+       probes_per_platform = n_probes,
+       n_common = nrow(combined),
+       platform_of_sample = platform_of_sample,
+       out_type = out_type,
+       rgset_target = target)
+}
+
+#' Derive a beta matrix from a harmonised RGChannelSet (Noob + getBeta).
+.rgset_to_beta <- function(rgset) {
+  mset <- minfi::preprocessNoob(rgset)
+  as.matrix(minfi::getBeta(mset))
+}
+
 #' Concatenate per-platform sample_info, adding a Platform column.
 #'
 #' Optionally joins extra columns (e.g. Group) from each platform's
@@ -300,27 +495,25 @@ merge_platform_segments <- function(sources, output_file = NULL) {
   merged
 }
 
-#' Merge beta, sample_info and segments from per-platform runs into one cohort.
+#' Merge per-platform runs into one cohort (beta intersection or RGSet combineArrays).
 #'
-#' Writes a merged/ tree mirroring a normal run's processed_data + cnv layout,
-#' so the existing dim-reduction and reference-projection steps can consume it
-#' unchanged. Deliberately does NOT merge RGChannelSets: minfi::combineArrays
-#' down-converts to the lowest common probe space and does not support EPICv2
-#' alongside EPIC/450k, and none of dim reduction, reference projection, or CNV
-#' plotting consumes an RGSet post-segmentation.
-#'
-#' @param sources      Named vector or data frame of platform -> run directory.
-#' @param output_dir   Destination for the merged cohort.
-#' @param policy       Probe reconciliation policy; "intersection".
-#' @param which        "raw" or "filtered" beta matrices.
-#' @param samplesheets Optional platform -> samplesheet CSV, to lift Group etc.
-#' @param compress     Gzip the merged beta matrix (default TRUE).
-#' @return List with beta, sample_info, segments and the paths written.
-merge_platforms <- function(sources, output_dir, policy = "intersection",
-                            which = "raw", samplesheets = NULL,
-                            compress = TRUE) {
+#' @param merge_by       "beta" (CpG intersection on saved beta matrices) or
+#'                       "rgset" (minfi::combineArrays on rgset.RData).
+#' @param rgset_target   When merge_by = "rgset", output manifest: 27k, 450k, EPIC.
+#' @param sources        Named vector or data frame of platform -> run directory.
+#' @param output_dir     Destination for the merged cohort.
+#' @param policy         Probe reconciliation policy for beta merge; "intersection".
+#' @param which          "raw" or "filtered" beta matrices (beta merge only).
+#' @param samplesheets   Optional platform -> samplesheet CSV, to lift Group etc.
+#' @param compress       Gzip the merged beta matrix (default TRUE).
+#' @return List with beta, sample_info, segments, optional rgset, and paths written.
+merge_platforms <- function(sources, output_dir, merge_by = "beta",
+                            rgset_target = "EPIC",
+                            policy = "intersection", which = "raw",
+                            samplesheets = NULL, compress = TRUE) {
   src <- .as_sources(sources)
-  message("=== Merging ", nrow(src), " platforms: ",
+  merge_by <- match.arg(merge_by, c("beta", "rgset"))
+  message("=== Merging ", nrow(src), " platforms (by ", merge_by, "): ",
           paste(src$platform, collapse = ", "), " ===")
 
   proc_dir <- file.path(output_dir, "processed_data")
@@ -328,31 +521,56 @@ merge_platforms <- function(sources, output_dir, policy = "intersection",
   dir.create(proc_dir, recursive = TRUE, showWarnings = FALSE)
   dir.create(seg_dir,  recursive = TRUE, showWarnings = FALSE)
 
-  bm <- merge_platform_betas(src, policy = policy, which = which)
+  rgset_obj <- NULL
+  if (merge_by == "beta") {
+    bm <- merge_platform_betas(src, policy = policy, which = which)
+    beta_mat <- bm$beta
+    platform_of_sample <- bm$platform_of_sample
+    n_common <- bm$n_common
+    probes_per_platform <- bm$probes_per_platform
+  } else {
+    rm <- merge_platform_rgsets(src, target = rgset_target)
+    rgset_obj <- rm$rgset
+    rgset <- rgset_obj
+    save(rgset, file = file.path(proc_dir, "rgset.RData"))
+    message("merge_platforms: wrote ", file.path(proc_dir, "rgset.RData"))
+    beta_mat <- .rgset_to_beta(rgset_obj)
+    platform_of_sample <- rm$platform_of_sample
+    n_common <- rm$n_common
+    probes_per_platform <- rm$probes_per_platform
+    bm <- list(beta = beta_mat, n_common = n_common,
+               probes_per_platform = probes_per_platform,
+               platform_of_sample = platform_of_sample,
+               rgset_target = rm$rgset_target, out_type = rm$out_type)
+  }
+
   si <- merge_platform_sample_info(src, samplesheets = samplesheets)
 
-  # Align sample_info to the beta column order; carry Platform from the merge
-  # so the two can never disagree.
-  if ("Sample_ID" %in% names(si)) {
-    ord <- match(colnames(bm$beta), si$Sample_ID)
+  sample_key <- if ("Sample_Name" %in% names(si)) "Sample_Name" else "Sample_ID"
+  if (sample_key %in% names(si)) {
+    ord <- match(colnames(beta_mat), si[[sample_key]])
+    if (any(is.na(ord))) {
+      ord2 <- match(colnames(beta_mat), si$Sample_ID)
+      ord[is.na(ord)] <- ord2[is.na(ord)]
+    }
     if (anyNA(ord)) {
       warning(sprintf("%d beta column(s) absent from sample_info: %s",
                       sum(is.na(ord)),
-                      paste(utils::head(colnames(bm$beta)[is.na(ord)], 5),
+                      paste(utils::head(colnames(beta_mat)[is.na(ord)], 5),
                             collapse = ", ")))
     }
     si <- si[ord[!is.na(ord)], , drop = FALSE]
     rownames(si) <- NULL
   }
-  si$Platform <- unname(bm$platform_of_sample[
-    match(si$Sample_ID, names(bm$platform_of_sample))])
+  si$Platform <- unname(platform_of_sample[
+    match(si[[sample_key]], names(platform_of_sample))])
 
   beta_path <- file.path(proc_dir,
                          if (compress) "beta_values.txt.gz" else "beta_values.txt")
   con <- if (compress) gzfile(beta_path, "w") else file(beta_path, "w")
   on.exit(try(close(con), silent = TRUE), add = TRUE)
   utils::write.table(
-    data.frame(ProbeID = rownames(bm$beta), bm$beta, check.names = FALSE),
+    data.frame(ProbeID = rownames(beta_mat), beta_mat, check.names = FALSE),
     con, sep = "\t", quote = FALSE, row.names = FALSE)
   close(con)
   on.exit(NULL)
@@ -367,17 +585,22 @@ merge_platforms <- function(sources, output_dir, policy = "intersection",
 
   summary_df <- data.frame(
     platform = src$platform,
-    n_samples = as.integer(table(bm$platform_of_sample)[src$platform]),
-    n_probes  = as.integer(bm$probes_per_platform[src$platform]),
+    n_samples = as.integer(table(platform_of_sample)[src$platform]),
+    n_probes  = as.integer(probes_per_platform[src$platform]),
     stringsAsFactors = FALSE)
-  summary_df$n_common_probes <- bm$n_common
+  summary_df$n_common_probes <- n_common
+  summary_df$merge_by <- merge_by
+  if (merge_by == "rgset") {
+    summary_df$rgset_target <- rgset_target
+  }
   utils::write.csv(summary_df, file.path(output_dir, "merge_summary.csv"),
                    row.names = FALSE)
 
-  message("=== Merge complete: ", bm$n_common, " probes x ",
-          ncol(bm$beta), " samples ===")
-  invisible(list(beta = bm$beta, sample_info = si, segments = segs,
-                 summary = summary_df, beta_path = beta_path))
+  message("=== Merge complete: ", n_common, " probes x ",
+          ncol(beta_mat), " samples ===")
+  invisible(list(beta = beta_mat, rgset = rgset_obj, sample_info = si,
+                 segments = segs, summary = summary_df, beta_path = beta_path,
+                 merge_by = merge_by))
 }
 
 # ---------------------------------------------------------------------------
